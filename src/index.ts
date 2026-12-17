@@ -3,7 +3,12 @@ import { readClipboardImage } from "./clipboard.ts";
 import { registerImageCompressionCommand } from "./compress.ts";
 import { type PasterConfig, resolvePasterConfig } from "./config.ts";
 import { PasterEditor } from "./editor.ts";
-import { appendImagePathContext, imagesForTextOptimized } from "./image-utils.ts";
+import {
+  appendImagePathContext,
+  describeReject,
+  imagesForTextOptimized,
+  replaceImagePathsInText,
+} from "./image-utils.ts";
 import {
   CursorImagePreviewWidget,
   ImageCompressionReportMessage,
@@ -162,7 +167,25 @@ export default function paster(pi: ExtensionAPI, config: PasterConfig = {}): voi
       activeEditor?.clearCursorPreview();
     }
 
-    const attachments = store.matchingPlaceholders(event.text);
+    let attachments = store.matchingPlaceholders(event.text);
+    let text = event.text;
+
+    // Another extension can replace the editor component after session_start,
+    // which takes paster's clipboard handler with it. Pi's built-in paste then
+    // leaves a temp image path in the draft. Convert that path on submit so the
+    // image still reaches the model.
+    if (attachments.length === 0) {
+      const converted = replaceImagePathsInText(text, {
+        cwd: ctx.cwd,
+        store,
+        onReject: (result) =>
+          describeReject(result, (message) => ctx.ui.notify(message, "warning")),
+      });
+      if (converted.replaced > 0) {
+        text = converted.text;
+        attachments = converted.accepted;
+      }
+    }
     if (attachments.length === 0) return { action: "continue" as const };
 
     if (ctx.isIdle()) {
@@ -176,14 +199,14 @@ export default function paster(pi: ExtensionAPI, config: PasterConfig = {}): voi
     // Optimize images on-submit so we never exceed Anthropic's 5 MB/image or
     // 32 MB/request caps. Per-attachment caching means each image is only
     // resized/recompressed once across the whole session.
-    const images = await imagesForTextOptimized(store, event.text, event.images);
-    const text = resolvedConfig.includeImagePathsInPrompt
-      ? appendImagePathContext(event.text, attachments)
-      : event.text;
+    const images = await imagesForTextOptimized(store, text, event.images);
+    const transformedText = resolvedConfig.includeImagePathsInPrompt
+      ? appendImagePathContext(text, attachments)
+      : text;
 
     return {
       action: "transform" as const,
-      text,
+      text: transformedText,
       images,
     };
   });
